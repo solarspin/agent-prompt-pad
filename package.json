@@ -1,0 +1,32 @@
+{
+  "name": "agent-prompt-pad",
+  "displayName": "Agent Prompt Pad",
+  "description": "Send prompts to Claude Code terminal from a sidebar pad",
+  "version": "0.0.1",
+  "publisher": "SolarspinDev",
+  "engines": { "vscode": "^1.80.0" },
+  "categories": ["Other"],
+  "license": "MIT",
+  "activationEvents": [],
+  "main": "./extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "agent-prompt-pad-container",
+          "title": "Agent Prompt Pad",
+          "icon": "./icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "agent-prompt-pad-container": [
+        {
+          "type": "webview",
+          "id": "agentPromptPad.view",
+          "name": "Prompt Pad"
+        }
+      ]
+    }
+  }
+}
