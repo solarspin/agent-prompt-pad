@@ -3,10 +3,27 @@ const vscode = require('vscode');
 const HISTORY_KEY = 'promptHistory';
 const HISTORY_MAX = 10;
 
+function stripAnsi(str) {
+  return str.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
+}
+
+// Matches [y/n], [Y/n], (1/2), (1/2/3), etc.
+const PROMPT_RE = /(\[y\/n\]|\[Y\/n\]|\[y\/N\]|\[Y\/N\]|\(\d+(?:\/\d+)+\))/i;
+
+function detectPrompt(text) {
+  const lines = text.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (line && PROMPT_RE.test(line)) return line;
+  }
+  return null;
+}
+
 class PromptPadProvider {
   constructor(context) {
     this._view = null;
     this._context = context;
+    this._promptShowing = false;
   }
 
   resolveWebviewView(webviewView) {
@@ -20,13 +37,17 @@ class PromptPadProvider {
         webviewView.webview.postMessage({ command: 'history', history });
         this._pushTerminals();
       } else if (message.command === 'send') {
+        this._clearPromptStatus();
         this._saveToHistory(message.text);
         this._sendToTerminal(message.text, message.terminalName);
       } else if (message.command === 'escape') {
+        this._clearPromptStatus();
         this._sendEscape(message.terminalName);
       } else if (message.command === 'yes') {
+        this._clearPromptStatus();
         this._sendYes(message.terminalName);
       } else if (message.command === 'yesAll') {
+        this._clearPromptStatus();
         this._sendYesAll(message.terminalName);
       }
     });
@@ -34,8 +55,32 @@ class PromptPadProvider {
     // Push updated terminal list whenever terminals open or close
     this._context.subscriptions.push(
       vscode.window.onDidOpenTerminal(() => this._pushTerminals()),
-      vscode.window.onDidCloseTerminal(() => this._pushTerminals())
+      vscode.window.onDidCloseTerminal(() => this._pushTerminals()),
+      vscode.window.onDidStartTerminalShellExecution(e => this._onShellExecution(e))
     );
+  }
+
+  async _onShellExecution(e) {
+    if (!e.terminal.name.toLowerCase().includes('claude')) return;
+    for await (const data of e.execution.read()) {
+      const text = stripAnsi(data);
+      const matched = detectPrompt(text);
+      if (matched) {
+        this._promptShowing = true;
+        this._view?.webview.postMessage({
+          command: 'terminalPrompt',
+          terminalName: e.terminal.name,
+          text: matched
+        });
+      } else if (this._promptShowing) {
+        this._clearPromptStatus();
+      }
+    }
+  }
+
+  _clearPromptStatus() {
+    this._promptShowing = false;
+    this._view?.webview.postMessage({ command: 'clearPrompt' });
   }
 
   _pushTerminals() {
@@ -102,7 +147,14 @@ class PromptPadProvider {
       return;
     }
     terminal.show(true);
-    terminal.sendText(text);
+    setTimeout(() => {
+      if (text.includes('\n')) {
+        terminal.sendText(`\x1b[200~${text}\x1b[201~`, false);
+        setTimeout(() => terminal.sendText('\r', false), 100);
+      } else {
+        terminal.sendText(text);
+      }
+    }, 50);
   }
 
   _getHtml() {
@@ -140,6 +192,24 @@ class PromptPadProvider {
 
   select:focus {
     border-color: var(--vscode-focusBorder);
+  }
+
+  .prompt-status {
+    background: var(--vscode-inputValidation-warningBackground, rgba(255, 200, 0, 0.1));
+    border: 1px solid var(--vscode-inputValidation-warningBorder, rgba(255, 200, 0, 0.5));
+    color: var(--vscode-foreground);
+    padding: 6px 8px;
+    border-radius: 2px;
+    margin-bottom: 6px;
+    font-size: 11px;
+    word-break: break-word;
+  }
+
+  .prompt-status.hidden { display: none; }
+
+  .prompt-status .terminal-name {
+    opacity: 0.7;
+    margin-right: 4px;
   }
 
   textarea {
@@ -213,6 +283,9 @@ class PromptPadProvider {
 </head>
 <body>
 <select id="terminalSelect"><option value="">— no terminals —</option></select>
+<div id="promptStatus" class="prompt-status hidden">
+  <span class="terminal-name" id="promptTerminal"></span><span id="promptText"></span>
+</div>
 <textarea id="prompt" placeholder="Type your prompt here..."></textarea>
 <div class="buttons">
   <button id="escBtn">Esc</button>
@@ -226,17 +299,32 @@ class PromptPadProvider {
   const vscode = acquireVsCodeApi();
   const textarea = document.getElementById('prompt');
   const terminalSelect = document.getElementById('terminalSelect');
+  const promptStatus = document.getElementById('promptStatus');
+  const promptTerminal = document.getElementById('promptTerminal');
+  const promptText = document.getElementById('promptText');
 
   let history = [];
   let historyIndex = -1;
 
   vscode.postMessage({ command: 'ready' });
 
+  function clearPromptStatus() {
+    promptStatus.classList.add('hidden');
+  }
+
   window.addEventListener('message', event => {
     const { command } = event.data;
 
     if (command === 'history') {
       history = event.data.history || [];
+
+    } else if (command === 'terminalPrompt') {
+      promptTerminal.textContent = event.data.terminalName + ': ';
+      promptText.textContent = event.data.text;
+      promptStatus.classList.remove('hidden');
+
+    } else if (command === 'clearPrompt') {
+      clearPromptStatus();
 
     } else if (command === 'terminals') {
       const names = event.data.names || [];
@@ -270,6 +358,7 @@ class PromptPadProvider {
   function send() {
     const text = textarea.value.trim();
     if (!text) return;
+    clearPromptStatus();
     vscode.postMessage({ command: 'send', text, terminalName: selectedTerminal() });
     history = [text, ...history.filter(h => h !== text)].slice(0, 10);
     historyIndex = -1;
@@ -280,16 +369,19 @@ class PromptPadProvider {
   document.getElementById('sendBtn').addEventListener('click', send);
 
   document.getElementById('escBtn').addEventListener('click', () => {
+    clearPromptStatus();
     vscode.postMessage({ command: 'escape', terminalName: selectedTerminal() });
     textarea.focus();
   });
 
   document.getElementById('yesBtn').addEventListener('click', () => {
+    clearPromptStatus();
     vscode.postMessage({ command: 'yes', terminalName: selectedTerminal() });
     textarea.focus();
   });
 
   document.getElementById('yesAllBtn').addEventListener('click', () => {
+    clearPromptStatus();
     vscode.postMessage({ command: 'yesAll', terminalName: selectedTerminal() });
     textarea.focus();
   });
