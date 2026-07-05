@@ -1,4 +1,7 @@
 const vscode = require('vscode');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 
 const HISTORY_KEY = 'promptHistory';
 const HISTORY_MAX = 10;
@@ -49,6 +52,10 @@ class PromptPadProvider {
       } else if (message.command === 'yesAll') {
         this._clearPromptStatus();
         this._sendYesAll(message.terminalName);
+      } else if (message.command === 'image') {
+        this._saveImage(message.data, message.type);
+      } else if (message.command === 'uriDrop') {
+        this._handleUriDrop(message.uri);
       }
     });
 
@@ -87,6 +94,30 @@ class PromptPadProvider {
     if (!this._view) return;
     const names = vscode.window.terminals.map(t => t.name);
     this._view.webview.postMessage({ command: 'terminals', names });
+  }
+
+  _saveImage(dataUrl, mimeType) {
+    try {
+      const base64 = dataUrl.replace(/^data:[^;]+;base64,/, '');
+      const ext = (mimeType || 'image/png').split('/')[1].replace('jpeg', 'jpg').replace(/[^a-z0-9]/gi, '') || 'png';
+      const dir = path.join(os.tmpdir(), 'agent-prompt-pad');
+      fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, `image-${Date.now()}.${ext}`);
+      fs.writeFileSync(file, Buffer.from(base64, 'base64'));
+      this._view?.webview.postMessage({ command: 'imagePath', path: file });
+    } catch (err) {
+      vscode.window.showWarningMessage(`Agent Prompt Pad: Could not save image: ${err.message}`);
+    }
+  }
+
+  _handleUriDrop(uri) {
+    try {
+      const parsed = vscode.Uri.parse(uri);
+      const p = parsed.scheme === 'file' ? parsed.fsPath : uri;
+      this._view?.webview.postMessage({ command: 'imagePath', path: p });
+    } catch {
+      this._view?.webview.postMessage({ command: 'imagePath', path: uri });
+    }
   }
 
   _saveToHistory(text) {
@@ -148,12 +179,11 @@ class PromptPadProvider {
     }
     terminal.show(true);
     setTimeout(() => {
-      if (text.includes('\n')) {
-        terminal.sendText(`\x1b[200~${text}\x1b[201~`, false);
-        setTimeout(() => terminal.sendText('\r', false), 100);
-      } else {
-        terminal.sendText(text);
-      }
+      // Paste the text (bracketed so TUIs treat it as one block), then send
+      // Enter as a separate keystroke — a trailing \n inside a paste is
+      // treated as literal text by Claude Code, not as submit.
+      terminal.sendText(`\x1b[200~${text}\x1b[201~`, false);
+      setTimeout(() => terminal.sendText('\r', false), 150);
     }, 50);
   }
 
@@ -293,7 +323,7 @@ class PromptPadProvider {
   <button id="yesAllBtn">Yes to All</button>
   <button id="sendBtn">Send</button>
 </div>
-<div class="hint">⌘↩ send &nbsp;·&nbsp; ↑↓ history</div>
+<div class="hint">⌘↩ send &nbsp;·&nbsp; ↑↓ history &nbsp;·&nbsp; paste/drop image</div>
 
 <script>
   const vscode = acquireVsCodeApi();
@@ -326,6 +356,9 @@ class PromptPadProvider {
     } else if (command === 'clearPrompt') {
       clearPromptStatus();
 
+    } else if (command === 'imagePath') {
+      insertAtCursor(event.data.path);
+
     } else if (command === 'terminals') {
       const names = event.data.names || [];
       const current = terminalSelect.value;
@@ -354,6 +387,77 @@ class PromptPadProvider {
   function selectedTerminal() {
     return terminalSelect.value || null;
   }
+
+  function insertAtCursor(text) {
+    const start = textarea.selectionStart;
+    const end = textarea.selectionEnd;
+    const before = textarea.value.slice(0, start);
+    const after = textarea.value.slice(end);
+    const pad = before && !before.endsWith(' ') && !before.endsWith('\\n') ? ' ' : '';
+    textarea.value = before + pad + text + ' ' + after;
+    const pos = (before + pad + text + ' ').length;
+    textarea.selectionStart = textarea.selectionEnd = pos;
+    textarea.focus();
+  }
+
+  function sendImageFile(file) {
+    const reader = new FileReader();
+    reader.onload = () => {
+      vscode.postMessage({ command: 'image', data: reader.result, type: file.type });
+    };
+    reader.readAsDataURL(file);
+  }
+
+  textarea.addEventListener('paste', e => {
+    const items = e.clipboardData && e.clipboardData.items;
+    if (!items) return;
+    for (const item of items) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        e.preventDefault();
+        sendImageFile(item.getAsFile());
+        return;
+      }
+    }
+  });
+
+  // Capture drags at the document level so drops anywhere in the pad work,
+  // and always preventDefault so VS Code's own drop handling doesn't swallow them.
+  ['dragenter', 'dragover'].forEach(type => {
+    document.addEventListener(type, e => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+  });
+
+  document.addEventListener('drop', e => {
+    e.preventDefault();
+    e.stopPropagation();
+    const dt = e.dataTransfer;
+    if (!dt) return;
+
+    // OS drags (Finder, browsers) provide real File objects
+    if (dt.files && dt.files.length) {
+      for (const file of dt.files) {
+        if (file.type.startsWith('image/')) {
+          sendImageFile(file);
+          return;
+        }
+      }
+    }
+
+    // VS Code Explorer/editor-tab drags provide a URI list, not File objects
+    const uriList = dt.getData('text/uri-list') || dt.getData('application/vnd.code.uri-list');
+    if (uriList) {
+      const uri = uriList.split(/\\r?\\n/).find(line => line && !line.startsWith('#'));
+      if (uri) {
+        vscode.postMessage({ command: 'uriDrop', uri });
+        return;
+      }
+    }
+
+    const text = dt.getData('text/plain');
+    if (text) insertAtCursor(text.trim());
+  });
 
   function send() {
     const text = textarea.value.trim();

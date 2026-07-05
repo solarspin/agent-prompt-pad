@@ -11,6 +11,7 @@ A sidebar pad for sending prompts to Claude Code running in your VS Code termina
 - **Yes to All** — selects "always allow" on Claude Code permission prompts
 - **Send** — sends your prompt (`⌘↩` on Mac, `Ctrl+Enter` on Windows/Linux)
 - **Prompt history** — press `↑` / `↓` to browse your last 10 sent prompts
+- **Paste or drop an image** — paste from clipboard or drag a file/tab into the pad to insert its path at the cursor
 
 ## Usage
 
